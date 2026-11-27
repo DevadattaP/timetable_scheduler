@@ -146,6 +146,14 @@ os.environ['PYTHONHASHSEED'] = '0'
 def _parse_date(s):
     return datetime.strptime(s, "%Y-%m-%d").date()
 
+def _section_required_slots(course: dict, section: str) -> int:
+    """Required slots for a course in a section (sections mode).
+    Falls back to the course-level requiredSlots when the section has no entry."""
+    per_section = course.get("requiredSlotsBySection") or {}
+    if section in per_section:
+        return int(per_section[section])
+    return int(course["requiredSlots"])
+
 def _generate_bucket_calendar(buckets, start_date, end_date, name_key, excluded_dates_key=None):
     """Build an ordered slot calendar for each schedule bucket.
 
@@ -339,7 +347,7 @@ def _solve(data):
             if key in required:
                 errors.append(f"Duplicate mapping for section {bucket} and course {code}")
                 continue
-            required[key] = int(course_meta[code]["requiredSlots"])
+            required[key] = _section_required_slots(course_meta[code], bucket)
             faculty_map[key] = m["facultyShortName"]
 
     valid_pairs = set(faculty_map.keys())
@@ -943,7 +951,7 @@ def _solve_multi(payload):
                 key = (ns(sem_id, bucket), code)
                 if key in required:
                     errors.append(f"[{sem_name}] Duplicate mapping for section {bucket} and course {code}"); continue
-                required[key]    = int(course_meta[code]["requiredSlots"])
+                required[key]    = _section_required_slots(course_meta[code], bucket)
                 faculty_map[key] = m["facultyShortName"]
 
         valid_pairs = set(faculty_map.keys())
@@ -1382,7 +1390,7 @@ def verify_timetable(data, timetable):
                 faculty_map[(area, code)] = course_to_faculty.get(code, "?")
     else:
         for m in mappings_cfg:
-            required[(m["section"], m["courseCode"])] = courses_cfg[m["courseCode"]]["requiredSlots"]
+            required[(m["section"], m["courseCode"])] = _section_required_slots(courses_cfg[m["courseCode"]], m["section"])
             faculty_map[(m["section"], m["courseCode"])] = m["facultyShortName"]
 
     # Build unavailability lookup sets (O(1) per row instead of dict-of-dict)
@@ -1829,7 +1837,7 @@ def _verify_semester_scoped(sem_cfg, sem_df, unavail_global):
                 faculty_map[(area, code)] = course_to_faculty.get(code, "?")
     else:
         for m in mappings_cfg:
-            required[(m["section"], m["courseCode"])] = courses_cfg[m["courseCode"]]["requiredSlots"]
+            required[(m["section"], m["courseCode"])] = _section_required_slots(courses_cfg[m["courseCode"]], m["section"])
             faculty_map[(m["section"], m["courseCode"])] = m["facultyShortName"]
 
     def _is_faculty_unavailable_global(f, d, ft):

@@ -687,6 +687,12 @@ function saveSectionModal(mode, editIdx) {
     const oldName = sem.sections[editIdx].name;
     if (oldName !== name) {
       sem.sectionMappings.forEach(m => { if (m.section===oldName) m.section=name; });
+      sem.courses.forEach(c => {
+        if (c.requiredSlotsBySection && oldName in c.requiredSlotsBySection) {
+          c.requiredSlotsBySection[name] = c.requiredSlotsBySection[oldName];
+          delete c.requiredSlotsBySection[oldName];
+        }
+      });
       sem.courseConflicts.forEach(group => {
         const i = group.sections.indexOf(oldName);
         if (i !== -1) group.sections[i] = name;
@@ -712,6 +718,7 @@ function deleteSection(idx, semId) {
     `Delete section "${s.name}"? Mappings using this section will also be removed.`,
     () => {
       sem.sectionMappings = sem.sectionMappings.filter(m => m.section!==s.name);
+      sem.courses.forEach(c => { if (c.requiredSlotsBySection) delete c.requiredSlotsBySection[s.name]; });
       const toDelete = [];
       let modified = 0;
       sem.courseConflicts.forEach((group, gi) => {
@@ -986,14 +993,64 @@ function courseModalBody(c) {
         <input type="number" id="c-credit" min="0" step="0.5" value="${c?c.credit:2}"/></div>
       <div class="form-group"><label>Duration (hrs)</label>
         <input type="number" id="c-duration" min="0" step="0.5" value="${c?c.duration:20}"/></div>
-      <div class="form-group"><label>Required Slots</label>
-        <input type="number" id="c-slots" min="1" value="${c?c.requiredSlots:8}"/></div>
-    </div>`;
+      ${areaMode ? `<div class="form-group"><label>Required Slots</label>
+        <input type="number" id="c-slots" min="1" value="${c?c.requiredSlots:8}"/></div>` : ''}
+    </div>
+    ${areaMode ? '' : `
+    <hr class="form-divider"/>
+    <div class="slots-label">Required Slots per Section</div>
+    <div class="form-row">
+      ${sem.sections.map(s => `<div class="form-group"><label>${escapeHtml(s.name)}</label>
+        <input type="number" class="c-sec-slots" data-sec="${escapeHtml(s.name)}" min="1"
+          value="${courseSectionSlots(c, s.name)}"/></div>`).join('')}
+    </div>`}`;
+}
+
+/* Required slots for a course in a section (sections mode); falls back to the course-level value. */
+function courseSectionSlots(c, secName) {
+  if (!c) return 8;
+  const per = c.requiredSlotsBySection || {};
+  return secName in per ? per[secName] : c.requiredSlots;
+}
+
+/* Parses "A=6;B=4" into {A: 6, B: 4}. Splits on ';' and uses the last '=' so section names may contain '='. */
+function parseSectionSlots(str) {
+  const out = {};
+  String(str || '').split(';').forEach(part => {
+    const i = part.lastIndexOf('=');
+    if (i < 0) return;
+    const name = part.slice(0, i).trim();
+    const n = parseInt(part.slice(i + 1));
+    if (name && !isNaN(n)) out[name] = n;
+  });
+  return out;
+}
+
+/* Reads the COURSES Required Slots cell: "A=6;B=4" (sections mode) or a plain number (areas mode). */
+function parseCourseSlots(cell) {
+  const bySection = parseSectionSlots(cell);
+  const vals = Object.values(bySection);
+  const requiredSlots = vals.length ? Math.max(...vals) : (parseInt(cell) || 0);
+  return { requiredSlots, requiredSlotsBySection: bySection };
+}
+
+/* Sections mode: give every section an explicit value. Old sheets with one number get that number for all sections. */
+function fillSectionSlots(sem) {
+  if (sem.configMode === 'areas') return;
+  sem.courses.forEach(c => {
+    c.requiredSlotsBySection = c.requiredSlotsBySection || {};
+    sem.sections.forEach(s => {
+      if (!(s.name in c.requiredSlotsBySection)) c.requiredSlotsBySection[s.name] = c.requiredSlots;
+    });
+  });
 }
 
 function openCourseModal(mode, idx, semId) {
   currentSemId = semId;
   const sem = getSem(semId);
+  if (sem.configMode!=='areas' && !sem.sections.length) {
+    toast('Add sections before adding courses.','warning'); return;
+  }
   const c   = (mode!=='add') ? sem.courses[idx] : null;
   const title = mode==='edit'?'Edit Course':mode==='dup'?'Duplicate Course':'Add Course';
   openModal(title, courseModalBody(c), () => saveCourseModal(mode, idx));
@@ -1007,13 +1064,19 @@ function saveCourseModal(mode, editIdx) {
   const short  = document.getElementById('c-short').value.trim();
   const credit = parseFloat(document.getElementById('c-credit').value)||0;
   const dur    = parseFloat(document.getElementById('c-duration').value)||0;
-  const slots  = parseInt(document.getElementById('c-slots').value)||0;
   if (!code||!title) { showModalError('Course code and title are required.'); return; }
   const areaMode = sem.configMode==='areas';
+  const bySection = Object.fromEntries(Array.from(document.querySelectorAll('.c-sec-slots'))
+    .map(el => [el.dataset.sec, parseInt(el.value)||0]));
+  // Sections mode: course-level requiredSlots is the fallback for sections without an entry (max of per-section values).
+  const slots  = areaMode
+    ? (parseInt(document.getElementById('c-slots').value)||0)
+    : Math.max(0, ...Object.values(bySection));
   const obj = {
     ...(mode==='edit'?(sem.courses[editIdx]||{}):{} ),
     code, title, shortTitle:short, credit, duration:dur, requiredSlots:slots,
   };
+  if (!areaMode) obj.requiredSlotsBySection = bySection;
   if (areaMode) {
     obj.areaShortName       = document.getElementById('c-area').value;
     obj.maxSessionsPerMonth = parseInt(document.getElementById('c-max-month').value)||0;
@@ -1050,7 +1113,7 @@ function renderCourses(semId) {
   const areaMap  = Object.fromEntries(sem.areas.map(a=>[a.shortName,a]));
   el.innerHTML = `<div class="table-wrap"><table class="data-table">
     <thead><tr><th>Code</th><th>Title</th><th>Short</th>${areaMode?'<th>Area</th>':''}
-      <th>Credit</th><th>Req Slots</th>${areaMode?'<th>Max Monthly</th>':''}
+      <th>Credit</th><th>Req Slots${areaMode?'':' (per section)'}</th>${areaMode?'<th>Max Monthly</th>':''}
       <th style="width:120px">Actions</th></tr></thead>
     <tbody>${sem.courses.map((c,i)=>`<tr>
       <td><span class="badge badge-blue" style="font-family:var(--font-m)">${c.code}</span></td>
@@ -1058,7 +1121,9 @@ function renderCourses(semId) {
       <td><span class="badge badge-grey">${c.shortTitle||'—'}</span></td>
       ${areaMode?`<td><span class="badge badge-gold" style="font-family:var(--font-m)">${areaMap[c.areaShortName]?areaMap[c.areaShortName].shortName:'—'}</span></td>`:''}
       <td>${c.credit}</td>
-      <td><span class="badge badge-gold">${c.requiredSlots}</span></td>
+      <td>${areaMode
+        ? `<span class="badge badge-gold">${c.requiredSlots}</span>`
+        : (sem.sections.map(s => `<span class="badge badge-gold" style="margin:.1rem">${escapeHtml(s.name)}: ${courseSectionSlots(c, s.name)}</span>`).join('') || '—')}</td>
       ${areaMode?`<td><span class="badge badge-blue">${c.maxSessionsPerMonth||0}</span></td>`:''}
       <td>
         <button class="btn btn-ghost btn-icon btn-sm" title="Edit"
@@ -1645,6 +1710,8 @@ function getConfigData() {
         if (areaMode) {
           base.areaShortName       = c.areaShortName || '';
           base.maxSessionsPerMonth = c.maxSessionsPerMonth || 0;
+        } else {
+          base.requiredSlotsBySection = Object.fromEntries(sem.sections.map(s => [s.name, courseSectionSlots(c, s.name)]));
         }
         return base;
       });
@@ -2266,7 +2333,10 @@ function renderVerifySemesterPanel(semId) {
   }
   // get all together required count form state
   const originalSem = getSem(semId);
-  const trueReqSlots = originalSem.courses.reduce((sum, c) => sum + (c.requiredSlots || 0), 0) * (originalSem.sections?.length || 1);
+  const trueReqSlots = originalSem.configMode === 'areas'
+    ? originalSem.courses.reduce((sum, c) => sum + (c.requiredSlots || 0), 0) * (originalSem.sections?.length || 1)
+    : (originalSem.sections || []).reduce((sum, s) =>
+        sum + originalSem.courses.reduce((cs, c) => cs + (courseSectionSlots(c, s.name) || 0), 0), 0);
   const sessionViol = sem.sessionViol || [];
   const sessionCount = sessionViol.reduce((sum, r) => sum + r.scheduled, 0);
   const requiredSessionCount = sessionViol.reduce((sum, r) => sum + r.required, 0);
@@ -2599,6 +2669,7 @@ function exportToExcel() {
   // ── One sheet per semester ────────────────────────────────────
   State.semesters.forEach(sem => {
     const cfg = sem.constraintConfig || defaultConstraintConfig();
+    const areaMode = sem.configMode === 'areas';
     const aoa = []; // array-of-arrays (rows)
 
     // ── Identifier (first cell tells the importer this is a semester sheet) ──
@@ -2641,7 +2712,8 @@ function exportToExcel() {
       aoa.push([
         c.code, c.title, c.shortTitle || '',
         c.areaShortName || '', c.maxSessionsPerMonth || '',
-        c.credit, c.duration, c.requiredSlots,
+        c.credit, c.duration,
+        areaMode ? c.requiredSlots : sem.sections.map(s => `${s.name}=${courseSectionSlots(c, s.name)}`).join(';'),
       ])
     );
     aoa.push([]);
@@ -3040,15 +3112,16 @@ function _parseSemesterSheet(rows, sheetName) {
   });
   sem.areas = [...areaMap.values()];
 
-  // COURSES: Code|Title|Short|AreaShort|MaxMonthly|Credit|Duration|ReqSlots
+  // COURSES: Code|Title|Short|AreaShort|MaxMonthly|Credit|Duration|ReqSlots ("sec=n;sec=n" in sections mode)
   sem.courses = dataRows('COURSES').filter(r => r[0] && r[1]).map(r => ({
     code: r[0], title: r[1], shortTitle: r[2] || '',
     areaShortName:       r[3] || '',
     maxSessionsPerMonth: parseInt(r[4])   || 0,
     credit:              parseFloat(r[5]) || 0,
     duration:            parseFloat(r[6]) || 0,
-    requiredSlots:       parseInt(r[7])   || 0,
+    ...parseCourseSlots(r[7]),
   }));
+  fillSectionSlots(sem);
 
   // FACULTY: Full Name | Short Name | Max Load | Slots String
   sem.faculty = dataRows('FACULTY').filter(r => r[0] && r[1]).map(r => {
@@ -3179,9 +3252,10 @@ function _parseLegacySheets(toObjects, sheetNames) {
       maxSessionsPerMonth: parseInt(r['Max Sessions / Month']) || 0,
       credit:              parseFloat(r['Credit'])    || 0,
       duration:            parseFloat(r['Duration'])  || 0,
-      requiredSlots:       parseInt(r['Required Slots']) || 0,
+      ...parseCourseSlots(r['Required Slots']),
     };
   }).filter(Boolean);
+  fillSectionSlots(sem);
 
   // Faculty
   sem.faculty = toObjects('Faculty').map(r => {
